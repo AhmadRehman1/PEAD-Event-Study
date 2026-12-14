@@ -2,7 +2,7 @@
 
 When a company beats analyst earnings expectations, does its stock keep rising in the weeks afterwards? And does it keep falling after a miss? If so, the market isn't fully pricing in the news on day one. This project tests that on 40 large US stocks over the last five years of earnings reports, using Python, yfinance and a set of t-tests.
 
-**Result:** no post-earnings drift. Across 626 earnings reports, beats and misses get a strong day-one reaction (a 3.9 percentage point gap) but nothing significant afterwards (20-day gap -0.42%, p = 0.66). Details in [Results](#results).
+**Result:** no post-earnings drift. Across 626 earnings reports, beats and misses get a strong day-one reaction (a 3.88 percentage point gap) but nothing significant afterwards (20-day gap -0.42%, p = 0.663). Details in [Results](#results).
 
 The effect is well known in the academic literature (Ball and Brown, 1968; Bernard and Thomas, 1989), but more recent work suggests it has mostly faded in big, heavily-covered stocks like the ones I'm using (see Martineau, "Rest in Peace Post-Earnings Announcement Drift", 2022). So I went in treating "no significant drift" as a perfectly reasonable answer. The aim was to run the test properly, not to force a result.
 
