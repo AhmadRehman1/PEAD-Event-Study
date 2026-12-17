@@ -42,7 +42,8 @@ BENCH = "SPY"
 YEARS_BACK = 5
 BEAT_THRESHOLD = 0.02
 MISS_THRESHOLD = -0.02
-MIN_ABS_ESTIMATE = 0.10
+MIN_ABS_ESTIMATE = 0.20
+SURPRISE_CLIP = 0.50
 
 HORIZONS = [1, 5, 10, 20]
 PRE_DAYS = 5
@@ -352,6 +353,25 @@ def season_test(ev: pd.DataFrame, col: str) -> dict:
     return res
 
 
+def surprise_regression(ev: pd.DataFrame, method: str) -> pd.DataFrame:
+    """Regress CAR on the surprise itself rather than the beat/miss bucket, so every
+    classified event counts (not just the ones past the +/-2% threshold). Surprise is
+    clipped to +/-SURPRISE_CLIP first: a handful of near-zero-EPS quarters otherwise
+    produce surprises in the hundreds of percent and dominate the line."""
+    rows = []
+    for k in (5, 20):
+        col = f"{method}_car1_{k}"
+        d = ev.dropna(subset=["surprise", col])
+        x_raw = d["surprise"].to_numpy()
+        x = np.clip(x_raw, -SURPRISE_CLIP, SURPRISE_CLIP)
+        y = d[col].to_numpy()
+        reg = stats.linregress(x, y)
+        rows.append({"window": f"CAR[1,{k}]", "k": k, "n": len(d),
+                     "n_clipped": int((np.abs(x_raw) > SURPRISE_CLIP).sum()),
+                     "slope": reg.slope, "r2": reg.rvalue ** 2, "p": reg.pvalue})
+    return pd.DataFrame(rows)
+
+
 def robustness_checks(ev: pd.DataFrame) -> pd.DataFrame:
     rows = []
 
@@ -457,7 +477,7 @@ def stars(p):
     return "" if pd.isna(p) else "***" if p < 0.01 else "**" if p < 0.05 else "*" if p < 0.10 else ""
 
 
-def results_markdown(ev, tab1, tab0, seas, robust, audit, universe_n, run_label, cfg) -> str:
+def results_markdown(ev, tab1, tab0, seas, robust, reg, audit, universe_n, run_label, cfg) -> str:
     n_beat, n_miss = int((ev.label == "beat").sum()), int((ev.label == "miss").sum())
     n_in = int((ev.label == "inline").sum())
     n_co = ev.loc[ev.label.isin(["beat", "miss"]), "ticker"].nunique()
@@ -483,6 +503,17 @@ def results_markdown(ev, tab1, tab0, seas, robust, audit, universe_n, run_label,
     block(tab0, "Table 2 - Full reaction window (includes the day-0 jump)",
           "Shown for context: this mostly measures the immediate price reaction, which is NOT the anomaly.")
 
+    L.append(f"**Table 3 - Continuous surprise regression (every classified event, not just beat/miss)**  \n"
+             f"CAR[1,k] regressed on the surprise itself, clipped to +/-{SURPRISE_CLIP:.0%} so a few near-zero-EPS "
+             f"quarters with huge percentage surprises don't dominate the line. A positive slope means bigger "
+             f"surprises are followed by more drift in the same direction.\n")
+    L.append("| Window | n | n clipped | CAR per +10pp surprise | R-squared | p |")
+    L.append("|---|---|---|---|---|---|")
+    for _, x in reg.iterrows():
+        L.append(f"| {x.window} | {int(x.n)} | {int(x.n_clipped)} | {pct(x.slope * 0.10)} | {x.r2:.3f} | "
+                 f"{pv(x.p)}{stars(x.p)} |")
+    L.append("")
+
     r = tab1[tab1.k == POST_DAYS].iloc[0]
     L.append("**Plain-English verdict (generated automatically from the numbers above)**\n")
     v = []
@@ -498,6 +529,11 @@ def results_markdown(ev, tab1, tab0, seas, robust, audit, universe_n, run_label,
         v.append(f"Robustness - clustering by earnings season ({sp['n_seasons']} quarters): the 20-day gap is "
                  f"{pct(sp['mean_spread'])} (t = {sp['t_spread']:.2f}, {peq(sp['p_spread'])}) - "
                  f"{'still significant' if sp['p_spread'] < 0.05 else 'not significant'} at 5%.")
+    rg = reg[reg.k == POST_DAYS].iloc[0]
+    v.append(f"Using the surprise size directly instead of the beat/miss split (Table 3, {int(rg.n)} events): "
+             f"a +10 percentage point larger surprise is followed by {pct(rg.slope * 0.10)} of extra 20-day CAR "
+             f"(R-squared {rg.r2:.3f}, {peq(rg.p)}) - "
+             f"{'a real relationship' if rg.p < 0.05 else 'not distinguishable from no relationship'} at the 5% level.")
     L.append("\n".join(f"- {s}" for s in v) + "\n")
 
     L.append("**Robustness checks** (20-day and 5-day drift, beat minus miss)\n")
@@ -537,7 +573,8 @@ def main():
     ap.add_argument("--planted-drift", type=float, default=0.0005, help="selftest: daily drift planted after beats/misses")
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--beat-threshold", type=float, default=BEAT_THRESHOLD)
-    ap.add_argument("--no-readme", action="store_true", help="do not write results into README.md")
+    ap.add_argument("--update-readme", action="store_true",
+                    help="overwrite the README results section with the raw tables")
     args = ap.parse_args()
 
     beat_th, miss_th = args.beat_threshold, -args.beat_threshold
@@ -561,13 +598,14 @@ def main():
             earn = load_earnings_alphavantage(list(UNIVERSE), DATA_DIR / "earnings_alphavantage.csv", args.refresh)
         else:
             earn = load_earnings_csv(args.earnings_csv)
-    event_start = pd.Timestamp(today) - pd.DateOffset(years=YEARS_BACK)
-    earn = earn[(earn["announce_date"] >= event_start) & (earn["announce_date"] <= pd.Timestamp(today))]
-    earn = earn[earn["ticker"].isin(UNIVERSE)]
-
 
     cal = px[BENCH].dropna().index
     rets = px.reindex(cal).pct_change(fill_method=None)
+
+    as_of = cal[-1].date()
+    event_start = pd.Timestamp(as_of) - pd.DateOffset(years=YEARS_BACK)
+    earn = earn[(earn["announce_date"] >= event_start) & (earn["announce_date"] <= pd.Timestamp(as_of))]
+    earn = earn[earn["ticker"].isin(UNIVERSE)]
 
 
     events = classify_events(earn, beat_th, miss_th, audit)
@@ -587,22 +625,24 @@ def main():
     tab0 = summary_table(ev, PRIMARY, start=0)
     seas = season_test(ev, f"{PRIMARY}_car1_{POST_DAYS}")
     robust = robustness_checks(ev)
+    reg = surprise_regression(ev, PRIMARY)
 
     ev.drop(columns=["day0_pos"]).to_csv(out_dir / "event_level_results.csv", index=False)
     tab1.to_csv(out_dir / "summary_drift_car1_k.csv", index=False)
     tab0.to_csv(out_dir / "summary_full_window_car0_k.csv", index=False)
     robust.to_csv(out_dir / "robustness_checks.csv", index=False)
+    reg.to_csv(out_dir / "surprise_regression.csv", index=False)
 
     label = ("SYNTHETIC SELF-TEST - NOT REAL MARKET DATA" if args.selftest
              else f"Generated {today}. Source: yfinance prices, {args.source} earnings.")
-    md = results_markdown(ev, tab1, tab0, seas, robust, audit, len(UNIVERSE), label,
+    md = results_markdown(ev, tab1, tab0, seas, robust, reg, audit, len(UNIVERSE), label,
                           {"beat": beat_th})
     (out_dir / "results_summary.md").write_text(md, encoding="utf-8")
     make_chart(paths[PRIMARY][(ev.label.isin(["beat", "miss"])).to_numpy()],
                ev[ev.label.isin(["beat", "miss"])], out_dir / "car_beats_vs_misses.png",
                "SYNTHETIC SELF-TEST\nNOT REAL DATA" if args.selftest else None)
     print("\n" + md)
-    if not args.selftest and not args.no_readme:
+    if not args.selftest and args.update_readme:
         if inject_into_readme(ROOT / "README.md", md):
             print("README.md results section updated.")
     print(f"\nOutputs written to {out_dir}")

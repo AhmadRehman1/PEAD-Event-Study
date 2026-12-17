@@ -1,0 +1,6 @@
+data/
+results_selftest/
+__pycache__/
+*.pyc
+.venv/
+venv/
