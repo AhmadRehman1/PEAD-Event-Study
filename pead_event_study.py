@@ -17,26 +17,12 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
+import extra_analyses as xa
+from data_sources import load_earnings_bulk, load_ff_factors, load_prices_bulk
+from universe import CORE40, Universe
 
-UNIVERSE = {
 
-    "AAPL": "XLK", "MSFT": "XLK", "NVDA": "XLK", "AVGO": "XLK", "ORCL": "XLK",
-    "CRM": "XLK", "ADBE": "XLK", "CSCO": "XLK", "AMD": "XLK", "QCOM": "XLK",
-
-    "GOOGL": "XLC", "META": "XLC", "NFLX": "XLC",
-
-    "AMZN": "XLY", "TSLA": "XLY", "HD": "XLY", "MCD": "XLY", "NKE": "XLY",
-
-    "WMT": "XLP", "PG": "XLP", "KO": "XLP", "COST": "XLP",
-
-    "UNH": "XLV", "JNJ": "XLV", "LLY": "XLV", "PFE": "XLV", "MRK": "XLV", "ABBV": "XLV",
-
-    "JPM": "XLF", "BAC": "XLF", "GS": "XLF", "MS": "XLF", "V": "XLF", "MA": "XLF",
-
-    "CAT": "XLI", "HON": "XLI", "GE": "XLI", "UPS": "XLI",
-
-    "XOM": "XLE", "CVX": "XLE",
-}
+UNIVERSE = CORE40
 BENCH = "SPY"
 
 YEARS_BACK = 5
@@ -57,6 +43,7 @@ METHODS = {
     "mm": "market model (beta-adjusted S&P 500)  [PRIMARY]",
     "ma": "market-adjusted (stock minus S&P 500)",
     "sa": "sector-adjusted (stock minus sector ETF)",
+    "ff4": "Fama-French 3 factors + momentum",
 }
 PRIMARY = "mm"
 
@@ -245,19 +232,31 @@ def assign_day0(e: pd.DataFrame, cal: pd.DatetimeIndex) -> pd.DataFrame:
     return e
 
 
-def compute_abnormal_returns(events: pd.DataFrame, rets: pd.DataFrame, cal: pd.DatetimeIndex, audit: Counter):
+def compute_abnormal_returns(events: pd.DataFrame, rets: pd.DataFrame, cal: pd.DatetimeIndex, audit: Counter,
+                             sector_map: dict, factors: pd.DataFrame | None = None):
     """For each event build the abnormal-return path from day -PRE_DAYS to day +POST_DAYS.
 
     abnormal return (AR) on a day = actual stock return - "normal" return
     cumulative abnormal return (CAR) = AR added up over the days of the window.
+    The sector and Fama-French versions are left blank for an event when their data doesn't
+    cover it (e.g. the XLC sector ETF only starts in 2018), rather than dropping the event.
     """
     idx = {t: i for i, t in enumerate(range(-PRE_DAYS, POST_DAYS + 1))}
     bench = rets[BENCH].to_numpy()
-    keep, out_rows, paths = [], [], {m: [] for m in METHODS}
+    if factors is not None:
+        f = factors.reindex(cal)
+        fx = f[["Mkt-RF", "SMB", "HML", "Mom"]].to_numpy(float)
+        rf = f["RF"].to_numpy(float)
+    methods = [m for m in METHODS if m != "ff4" or factors is not None]
+    nan_path = np.full(PRE_DAYS + POST_DAYS + 1, np.nan)
+    keep, out_rows, paths = [], [], {m: [] for m in methods}
     for i, ev in events.iterrows():
         p0 = int(ev["day0_pos"])
         lo_est, hi_est = p0 + EST_WINDOW[0], p0 + EST_WINDOW[1]
         lo_ev, hi_ev = p0 - PRE_DAYS, p0 + POST_DAYS
+        if ev["ticker"] not in rets.columns:
+            audit["dropped: no price data for the stock"] += 1
+            continue
         if hi_ev >= len(cal):
             audit["dropped: fewer than 20 trading days of data after day 0"] += 1
             continue
@@ -266,8 +265,8 @@ def compute_abnormal_returns(events: pd.DataFrame, rets: pd.DataFrame, cal: pd.D
             continue
         assert hi_est < lo_ev, "LOOKAHEAD GUARD: estimation window must end before the event window starts"
         s = rets[ev["ticker"]].to_numpy()
-        sec = rets[UNIVERSE[ev["ticker"]]].to_numpy()
-
+        sec_name = sector_map.get(ev["ticker"], BENCH)
+        sec = rets[sec_name].to_numpy() if sec_name in rets.columns else bench
 
         y, x = s[lo_est:hi_est + 1], bench[lo_est:hi_est + 1]
         ok = ~np.isnan(y) & ~np.isnan(x)
@@ -279,10 +278,21 @@ def compute_abnormal_returns(events: pd.DataFrame, rets: pd.DataFrame, cal: pd.D
         alpha = yv.mean() - beta * xv.mean()
 
         ys, xs, ss = s[lo_ev:hi_ev + 1], bench[lo_ev:hi_ev + 1], sec[lo_ev:hi_ev + 1]
-        if np.isnan(ys).any() or np.isnan(xs).any() or np.isnan(ss).any():
+        if np.isnan(ys).any() or np.isnan(xs).any():
             audit["dropped: missing prices inside the event window"] += 1
             continue
         ar = {"mm": ys - (alpha + beta * xs), "ma": ys - xs, "sa": ys - ss}
+
+        if factors is not None:
+            fe, re_ = fx[lo_est:hi_est + 1], rf[lo_est:hi_est + 1]
+            okf = ok & ~np.isnan(fe).any(axis=1) & ~np.isnan(re_)
+            fw, rw = fx[lo_ev:hi_ev + 1], rf[lo_ev:hi_ev + 1]
+            if okf.sum() >= MIN_EST_OBS and not np.isnan(fw).any() and not np.isnan(rw).any():
+                X = np.column_stack([np.ones(okf.sum()), fe[okf]])
+                coef = np.linalg.lstsq(X, y[okf] - re_[okf], rcond=None)[0]
+                ar["ff4"] = (ys - rw) - (coef[0] + fw @ coef[1:])
+            else:
+                ar["ff4"] = nan_path
 
         row = {"beta": beta}
         for m, a in ar.items():
@@ -292,6 +302,7 @@ def compute_abnormal_returns(events: pd.DataFrame, rets: pd.DataFrame, cal: pd.D
             for k in HORIZONS:
                 row[f"{m}_car0_{k}"] = rebased[idx[k]]
                 row[f"{m}_car1_{k}"] = rebased[idx[k]] - rebased[idx[0]]
+            row[f"{m}_ear"] = rebased[idx[0]] - rebased[idx[-2]]
         keep.append(i)
         out_rows.append(row)
     ev2 = events.loc[keep].copy()
@@ -376,6 +387,7 @@ def robustness_checks(ev: pd.DataFrame) -> pd.DataFrame:
     rows = []
 
     def add(check, variant, col, b, m):
+        b, m = b[~np.isnan(b)], m[~np.isnan(m)]
         t, p = t_diff(b, m)
         rows.append({"check": check, "variant": variant, "window": col.split("_", 1)[1],
                      "n_beat": len(b), "n_miss": len(m), "mean_beat": np.mean(b), "mean_miss": np.mean(m),
@@ -383,10 +395,12 @@ def robustness_checks(ev: pd.DataFrame) -> pd.DataFrame:
 
 
     for meth, desc in METHODS.items():
+        if f"{meth}_car1_5" not in ev.columns:
+            continue
         for k in (5, 20):
             col = f"{meth}_car1_{k}"
             add("abnormal-return definition", desc.split("  ")[0], col,
-                ev.loc[ev.label == "beat", col].to_numpy(), ev.loc[ev.label == "miss", col].to_numpy())
+                ev.loc[ev.label == "beat", col].to_numpy(float), ev.loc[ev.label == "miss", col].to_numpy(float))
 
     col = f"{PRIMARY}_car1_20"
     for th in (0.02, 0.05, 0.10):
@@ -563,10 +577,221 @@ def inject_into_readme(readme: Path, md: str):
     return True
 
 
+def run_extra_analyses(ev: pd.DataFrame, paths: dict, rets: pd.DataFrame) -> dict:
+    col20, col5 = f"{PRIMARY}_car1_20", f"{PRIMARY}_car1_5"
+    ycols = [col5, col20]
+    x = {}
+    ev = ev.assign(quarter=ev["day0_date"].dt.to_period("Q").astype(str))
+    x["reg_ear"] = xa.regress(ev, f"{PRIMARY}_ear", ycols, clip=0.20, scale=0.05, cluster="quarter")
+    x["reg_sue"] = xa.regress(ev, "sue", ycols, clip=5.0, scale=1.0, cluster="quarter")
+    ear = f"{PRIMARY}_ear"
+    x["ear_by_year"] = pd.concat([xa.regress(g, ear, [col20], clip=0.20, scale=0.05).assign(year=y)
+                                  for y, g in ev.groupby(ev["day0_date"].dt.year)], ignore_index=True)
+    loo = [xa.regress(ev[ev.ticker != t], ear, [col20], clip=0.20, scale=0.05).effect.iloc[0]
+           for t in ev.ticker.unique()]
+    x["ear_leave_one_out"] = (min(loo), max(loo))
+    x["bucket_ear"] = xa.bucket_test(ev, f"{PRIMARY}_ear", col20, 0.02, -0.02)
+    x["bucket_sue"] = xa.bucket_test(ev, "sue", col20, 1.0, -1.0)
+
+    signals = {
+        "EPS beat / miss": np.where(ev.label == "beat", 1, np.where(ev.label == "miss", -1, 0)),
+        "Day-0 reaction (+/-2%)": np.where(ev[f"{PRIMARY}_ear"] > 0.02, 1, np.where(ev[f"{PRIMARY}_ear"] < -0.02, -1, 0)),
+        "Seasonal SUE (+/-1)": np.where(ev["sue"] > 1, 1, np.where(ev["sue"] < -1, -1, 0)),
+    }
+    port_rows, port_series = [], {}
+    for name, side in signals.items():
+        summ, ser = xa.calendar_time_portfolio(ev, pd.Series(side), rets, BENCH, POST_DAYS)
+        if summ is None:
+            continue
+        port_rows.append({"signal": name, "positions": int((side != 0).sum()), **summ})
+        port_series[name] = ser
+    x["portfolio"] = pd.DataFrame(port_rows)
+    x["portfolio_series"] = port_series
+
+    b = ev.loc[ev.label == "beat", col20].to_numpy(float)
+    m = ev.loc[ev.label == "miss", col20].to_numpy(float)
+    se = np.sqrt(b.var(ddof=1) / len(b) + m.var(ddof=1) / len(m))
+    x["mde_spread20"] = xa.Z_POWER * se
+
+    x["timing"] = xa.timing_diagnostic(ev, paths[PRIMARY], PRE_DAYS)
+    x["by_year"] = xa.by_period(ev, col20, ev["day0_date"].dt.year, "year")
+    if ev["group"].nunique() > 1:
+        x["by_group"] = xa.by_period(ev, col20, ev["group"], "group")
+    return x
+
+
+def multiple_testing(tab1, reg, robust, seas, extra) -> pd.DataFrame:
+    fam = []
+    for _, r in tab1.iterrows():
+        fam += [(f"{r.window} beats vs 0", r.p_beat), (f"{r.window} misses vs 0", r.p_miss),
+                (f"{r.window} beat minus miss", r.p_spread)]
+    for _, r in reg.iterrows():
+        fam.append((f"EPS surprise regression {r.window}", r.p))
+    for key, name in (("reg_ear", "Day-0 reaction regression"), ("reg_sue", "Seasonal SUE regression")):
+        for _, r in extra[key].iterrows():
+            fam.append((f"{name} {'CAR[1,5]' if r.y.endswith('_5') else 'CAR[1,20]'} (clustered)", r.p_cluster))
+    for key, name in (("bucket_ear", "Day-0 reaction buckets"), ("bucket_sue", "Seasonal SUE buckets")):
+        if "p" in extra[key]:
+            fam.append((f"{name} CAR[1,20]", extra[key]["p"]))
+    for _, r in extra["portfolio"].iterrows():
+        fam.append((f"Calendar-time portfolio: {r.signal}", 2 * stats.norm.sf(abs(r.t_nw))))
+    for _, r in robust.iterrows():
+        fam.append((f"Robustness: {r.variant} {r.window}", r.p_spread))
+    if not pd.isna(seas.get("p_spread", np.nan)):
+        fam.append(("Quarter-clustered gap CAR[1,20]", seas["p_spread"]))
+    df = pd.DataFrame(fam, columns=["test", "p"]).dropna()
+    df["p_holm"] = xa.holm(df.p)
+    df["q_bh"] = xa.benjamini_hochberg(df.p)
+    return df.sort_values("p").reset_index(drop=True)
+
+
+def extra_markdown(x: dict, mt: pd.DataFrame) -> str:
+    L = []
+    L.append("**Table 4 - Surprise measures that don't depend on analyst consensus**  \n"
+             "Day-0 reaction = abnormal return on days -1 and 0 (the market's own verdict on the news). "
+             "Seasonal SUE = change in EPS versus the same quarter a year earlier, divided by how much that "
+             "change usually varies for the stock. Drift is still measured from day +1, so neither overlaps "
+             "the drift window. Effects are the extra drift for a +5pp day-0 reaction and for +1 SUE. "
+             "The clustered p-value allows for events in the same quarter sharing shocks and is the one to trust.\n")
+    L.append("| Measure | Window | n | Effect | R-squared | p (simple) | p (clustered by quarter) | "
+             "Smallest effect detectable (clustered) |")
+    L.append("|---|---|---|---|---|---|---|---|")
+    for key, name in (("reg_ear", "Day-0 reaction (per +5pp)"), ("reg_sue", "Seasonal SUE (per +1)")):
+        for _, r in x[key].iterrows():
+            w = "CAR[1,5]" if r.y.endswith("_5") else "CAR[1,20]"
+            L.append(f"| {name} | {w} | {int(r.n)} | {pct(r.effect)} | {r.r2:.3f} | {pv(r.p)}{stars(r.p)} | "
+                     f"{pv(r.p_cluster)}{stars(r.p_cluster)} | {abs(r.mde_cluster) * 100:.2f}% |")
+    L.append("")
+    L.append("| Bucket test, CAR[1,20] | n good news | n bad news | Good minus bad | t-stat | p |")
+    L.append("|---|---|---|---|---|---|")
+    for key, name in (("bucket_ear", "Day-0 reaction above +2% vs below -2%"),
+                      ("bucket_sue", "SUE above +1 vs below -1")):
+        r = x[key]
+        if "p" in r:
+            L.append(f"| {name} | {r['n_hi']} | {r['n_lo']} | {pct(r['spread'])} | {r['t']:.2f} | "
+                     f"{pv(r['p'])}{stars(r['p'])} |")
+    L.append("")
+
+    lo, hi = x["ear_leave_one_out"]
+    L.append(f"Day-0 reaction effect on CAR[1,20] (per +5pp) by year, and leaving out one company at a time "
+             f"(range {pct(lo)} to {pct(hi)}):\n")
+    L.append("| Year | n | Effect | p |")
+    L.append("|---|---|---|---|")
+    for _, r in x["ear_by_year"].iterrows():
+        L.append(f"| {int(r.year)} | {int(r.n)} | {pct(r.effect)} | {pv(r.p)}{stars(r.p)} |")
+    L.append("")
+
+    L.append("**Table 5 - Calendar-time long-short portfolio (could you trade it?)**  \n"
+             "Buy good-news stocks and short bad-news stocks at the close of day 0, hold to day +20, each "
+             "position hedged with beta x SPY. One return per trading day, so overlapping events and shared "
+             "market shocks are handled properly; t-stat uses Newey-West standard errors. Costs are per side "
+             "on the stock trades.\n")
+    L.append("| Signal | Positions | Days invested | Ann. return (gross) | Sharpe (gross) | t-stat | "
+             "Breakeven cost | Sharpe at 5bp | Sharpe at 10bp |")
+    L.append("|---|---|---|---|---|---|---|---|---|")
+    for _, r in x["portfolio"].iterrows():
+        be = "n/a (loses before costs)" if r.breakeven_bps <= 0 else f"{r.breakeven_bps:.1f}bp"
+        L.append(f"| {r.signal} | {r.positions} | {r.pct_days_invested:.0%} | {pct(r.ann_return)} | "
+                 f"{r.sharpe:.2f} | {r.t_nw:.2f} | {be} | {r.sharpe_net_5bp:.2f} | {r.sharpe_net_10bp:.2f} |")
+    L.append("")
+
+    L.append(f"**Statistical power.** With these sample sizes, the smallest 20-day beat-minus-miss gap the test "
+             f"would detect 80% of the time (at the 5% level) is {x['mde_spread20'] * 100:.2f}%. Smaller "
+             f"effects could exist and go unnoticed.\n")
+
+    n_raw = int((mt.p < 0.05).sum())
+    L.append(f"**Table 6 - Multiple-testing check.** {len(mt)} tests in total; {n_raw} have p < 0.05 before "
+             f"correction (about {len(mt) * 0.05:.1f} would be expected by chance alone). After Holm correction "
+             f"{int((mt.p_holm < 0.05).sum())} remain; after Benjamini-Hochberg {int((mt.q_bh < 0.05).sum())} remain. "
+             f"Smallest five p-values:\n")
+    L.append("| Test | p | Holm-adjusted p | BH q-value |")
+    L.append("|---|---|---|---|")
+    for _, r in mt.head(5).iterrows():
+        L.append(f"| {r.test} | {pv(r.p)} | {pv(r.p_holm)} | {pv(r.q_bh)} |")
+    L.append("")
+
+    L.append("**Table 7 - Is day 0 in the right place?** Average size of the abnormal return (ignoring sign) on "
+             "each day. If the timing rule works, day 0 should stand out.\n")
+    t = x["timing"]
+    days = [c for c in t.columns if c.startswith("day")]
+    L.append("| Timing | n | " + " | ".join(days) + " | Peak |")
+    L.append("|" + "---|" * (len(days) + 3))
+    for _, r in t.iterrows():
+        L.append(f"| {r.timing} | {r.n} | " + " | ".join(f"{r[d] * 100:.2f}%" for d in days) +
+                 f" | day {int(r.peak_day):+d} |")
+    L.append("")
+
+    def period_table(df, key, title):
+        L.append(title)
+        L.append(f"| {key.title()} | n beats | n misses | Beat minus miss | t-stat | p |")
+        L.append("|---|---|---|---|---|---|")
+        for _, r in df.iterrows():
+            k = int(r[key]) if isinstance(r[key], float) and float(r[key]).is_integer() else r[key]
+            if "p" in r and not pd.isna(r.get("p")):
+                L.append(f"| {k} | {int(r.n_beat)} | {int(r.n_miss)} | {pct(r.spread)} | {r.t:.2f} | "
+                         f"{pv(r.p)}{stars(r.p)} |")
+            else:
+                L.append(f"| {k} | {int(r.n_beat)} | {int(r.n_miss)} | too few misses | | |")
+        L.append("")
+
+    period_table(x["by_year"], "year", "**Table 8 - Year by year** (20-day drift, beat minus miss)\n")
+    if "by_group" in x:
+        period_table(x["by_group"], "group", "**Table 9 - By company size** (index membership at the time; "
+                                             "20-day drift, beat minus miss)\n")
+    return "\n".join(L)
+
+
+def make_portfolio_chart(series: dict, summary: pd.DataFrame, out_png: Path, watermark: str | None):
+    """Cumulative return before costs for each signal's long-short portfolio."""
+    colors = [BLUE, ORANGE, "#1baf7a"]
+    fig, ax = plt.subplots(figsize=(10, 5.8), dpi=160)
+    fig.patch.set_facecolor(SURFACE)
+    ax.set_facecolor(SURFACE)
+    ends = []
+    for (name, ser), color in zip(series.items(), colors):
+        cum = (np.cumprod(1 + ser["gross"].to_numpy()) - 1) * 100
+        sh = summary.set_index("signal").loc[name]
+        ax.plot(ser.index, cum, color=color, lw=2, label=f"{name}  (Sharpe {sh.sharpe:.2f}, t = {sh.t_nw:.2f})")
+        ax.plot([ser.index[-1]], [cum[-1]], "o", ms=8, color=color, mec=SURFACE, mew=2, zorder=5)
+        ends.append([cum[-1], cum[-1], ser.index[-1]])
+    lo, hi = ax.get_ylim()
+    gap = (hi - lo) * 0.045
+    ends.sort(key=lambda e: e[0])
+    for i in range(1, len(ends)):
+        ends[i][1] = max(ends[i][1], ends[i - 1][1] + gap)
+    for value, y, x_end in ends:
+        ax.text(x_end + pd.Timedelta(days=20), y, f"{value:+.0f}%", va="center", ha="left", fontsize=10, color=INK)
+    ax.axhline(0, color=AXIS, lw=1)
+    ax.grid(axis="y", color=GRID, lw=1)
+    for sp in ("top", "right", "left", "bottom"):
+        ax.spines[sp].set_visible(False)
+    ax.tick_params(colors=MUTED, length=0, labelsize=10)
+    ax.set_ylabel("Cumulative return before costs", color=INK2, fontsize=10.5)
+    ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:+.0f}%" if v else "0%"))
+    ax.legend(loc="upper left", frameon=False, fontsize=9.5, labelcolor=INK2)
+    fig.text(0.075, 0.95, "Which definition of 'surprise' can you trade?", fontsize=15,
+             fontweight="semibold", color=INK, ha="left")
+    fig.text(0.075, 0.905, "Long good news, short bad news, from the close of day 0 to day +20, hedged with beta x SPY",
+             fontsize=10.5, color=INK2, ha="left")
+    fig.text(0.075, 0.015, "Equal weight across open positions; one return per trading day. Before transaction costs "
+                           "(see Table 5 for breakeven costs). t-stats use Newey-West standard errors.",
+             fontsize=8.5, color=MUTED, ha="left", va="bottom")
+    if watermark:
+        fig.text(0.5, 0.5, watermark, fontsize=30, color="#b0aea5", alpha=0.35, ha="center", va="center", rotation=25)
+    fig.subplots_adjust(left=0.09, right=0.91, top=0.84, bottom=0.12)
+    fig.savefig(out_png, facecolor=SURFACE)
+    plt.close(fig)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--universe", choices=["core40", "sp500", "sp1500"], default="core40",
+                    help="core40 = the original 40 stocks; sp500 = point-in-time S&P 500; "
+                         "sp1500 = sp500 plus today's S&P 400 and 600")
+    ap.add_argument("--years", type=int, default=YEARS_BACK, help="years of earnings events to study")
+    ap.add_argument("--factors", action="store_true", help="also compute Fama-French 4-factor abnormal returns")
     ap.add_argument("--source", choices=["yfinance", "alphavantage", "csv"], default="yfinance",
-                    help="where earnings data comes from (prices always come from yfinance)")
+                    help="where earnings data comes from for core40 (prices always come from yfinance)")
     ap.add_argument("--earnings-csv", help="path to your own earnings CSV (with --source csv)")
     ap.add_argument("--refresh", action="store_true", help="ignore cached data and re-download")
     ap.add_argument("--selftest", action="store_true", help="run on synthetic data with a planted drift")
@@ -579,38 +804,69 @@ def main():
 
     beat_th, miss_th = args.beat_threshold, -args.beat_threshold
     audit: Counter = Counter()
-    out_dir = ROOT / ("results_selftest" if args.selftest else "results")
+    legacy = args.universe == "core40" and args.years == YEARS_BACK
+    if args.selftest:
+        out_dir = ROOT / "results_selftest"
+    elif legacy and not args.factors:
+        out_dir = ROOT / "results"
+    else:
+        out_dir = ROOT / f"results_{args.universe}_{args.years}y{'_ff' if args.factors else ''}"
     out_dir.mkdir(exist_ok=True)
 
-
+    factors = None
+    n_universe = len(UNIVERSE)
     if args.selftest:
         print(f"SELF-TEST: synthetic data, planted drift = {args.planted_drift:+.4%} per day for {POST_DAYS} days.")
         px, earn = make_synthetic(args.planted_drift, args.seed)
         today = px.index[-1].date()
+        uni = Universe("core40", DATA_DIR)
     else:
         today = date.today()
-        symbols = list(UNIVERSE) + [BENCH] + sorted(set(UNIVERSE.values()))
-        start_px = today - timedelta(days=int(365.25 * YEARS_BACK) + 500)
-        px = load_prices(symbols, start_px, today + timedelta(days=1), DATA_DIR / "prices.csv", args.refresh)
-        if args.source == "yfinance":
-            earn = load_earnings_yfinance(list(UNIVERSE), DATA_DIR / "earnings_yfinance.csv", args.refresh)
-        elif args.source == "alphavantage":
-            earn = load_earnings_alphavantage(list(UNIVERSE), DATA_DIR / "earnings_alphavantage.csv", args.refresh)
+        uni = Universe(args.universe, DATA_DIR, args.refresh)
+        start_px = today - timedelta(days=int(365.25 * args.years) + 500)
+        if legacy:
+            symbols = list(UNIVERSE) + [BENCH] + sorted(set(UNIVERSE.values()))
+            px = load_prices(symbols, start_px, today + timedelta(days=1), DATA_DIR / "prices.csv", args.refresh)
+            if args.source == "yfinance":
+                earn = load_earnings_yfinance(list(UNIVERSE), DATA_DIR / "earnings_yfinance.csv", args.refresh)
+            elif args.source == "alphavantage":
+                earn = load_earnings_alphavantage(list(UNIVERSE), DATA_DIR / "earnings_alphavantage.csv", args.refresh)
+            else:
+                earn = load_earnings_csv(args.earnings_csv)
         else:
-            earn = load_earnings_csv(args.earnings_csv)
+            window_start = today - timedelta(days=int(365.25 * args.years) + 30)
+            tickers = uni.tickers_active_between(window_start, today)
+            print(f"Universe {args.universe}: {len(tickers)} tickers were members at some point in the window.")
+            n_universe = len(tickers)
+            etfs = sorted(set(uni.sector_map.values()) - {BENCH})
+            px = load_prices_bulk([BENCH] + etfs + tickers, start_px, today + timedelta(days=1),
+                                  DATA_DIR, args.refresh)
+            earn = load_earnings_bulk(tickers, DATA_DIR, min(100, args.years * 4 + 16), args.refresh)
+        if args.factors:
+            try:
+                factors = load_ff_factors(DATA_DIR, args.refresh)
+            except Exception as exc:
+                print(f"  ! Fama-French download failed ({type(exc).__name__}: {str(exc)[:100]}); "
+                      f"carrying on without the 4-factor model")
 
     cal = px[BENCH].dropna().index
     rets = px.reindex(cal).pct_change(fill_method=None)
 
+    sue = xa.seasonal_sue(earn)
     as_of = cal[-1].date()
-    event_start = pd.Timestamp(as_of) - pd.DateOffset(years=YEARS_BACK)
+    event_start = pd.Timestamp(as_of) - pd.DateOffset(years=args.years)
     earn = earn[(earn["announce_date"] >= event_start) & (earn["announce_date"] <= pd.Timestamp(as_of))]
-    earn = earn[earn["ticker"].isin(UNIVERSE)]
-
+    earn = earn[earn["ticker"].isin(uni.tickers)]
+    before = len(earn.drop_duplicates(subset=["ticker", "announce_date"]))
+    earn = uni.assign_groups(earn)
+    if before - len(earn.drop_duplicates(subset=["ticker", "announce_date"])):
+        audit["dropped: stock not in the index on the announcement date"] = \
+            before - len(earn.drop_duplicates(subset=["ticker", "announce_date"]))
 
     events = classify_events(earn, beat_th, miss_th, audit)
     events = assign_day0(events, cal)
-    ev, paths = compute_abnormal_returns(events, rets, cal, audit)
+    events = events.merge(sue, on=["ticker", "announce_date"], how="left")
+    ev, paths = compute_abnormal_returns(events, rets, cal, audit, uni.sector_map, factors)
     if ev.empty:
         sys.exit("No usable events - check the data audit above.")
     audit["events kept for analysis (all labels)"] = len(ev)
@@ -620,27 +876,39 @@ def main():
     print("\nTiming of announcements:", {k: int(v) for k, v in ev["timing"].value_counts().items()})
     print("Labels:", {k: int(v) for k, v in ev["label"].value_counts().items()})
 
-
     tab1 = summary_table(ev, PRIMARY, start=1)
     tab0 = summary_table(ev, PRIMARY, start=0)
     seas = season_test(ev, f"{PRIMARY}_car1_{POST_DAYS}")
     robust = robustness_checks(ev)
     reg = surprise_regression(ev, PRIMARY)
+    extra = run_extra_analyses(ev, paths, rets)
+    mt = multiple_testing(tab1, reg, robust, seas, extra)
 
     ev.drop(columns=["day0_pos"]).to_csv(out_dir / "event_level_results.csv", index=False)
     tab1.to_csv(out_dir / "summary_drift_car1_k.csv", index=False)
     tab0.to_csv(out_dir / "summary_full_window_car0_k.csv", index=False)
     robust.to_csv(out_dir / "robustness_checks.csv", index=False)
     reg.to_csv(out_dir / "surprise_regression.csv", index=False)
+    pd.concat([extra["reg_ear"], extra["reg_sue"]]).to_csv(out_dir / "alt_surprise_regressions.csv", index=False)
+    extra["portfolio"].to_csv(out_dir / "calendar_time_portfolio.csv", index=False)
+    mt.to_csv(out_dir / "multiple_testing.csv", index=False)
+    extra["timing"].to_csv(out_dir / "timing_check.csv", index=False)
+    extra["by_year"].to_csv(out_dir / "by_year.csv", index=False)
+    if "by_group" in extra:
+        extra["by_group"].to_csv(out_dir / "by_size_group.csv", index=False)
 
+    src = "synthetic" if args.selftest else f"{args.universe}, {args.years} years, yfinance"
     label = ("SYNTHETIC SELF-TEST - NOT REAL MARKET DATA" if args.selftest
-             else f"Generated {today}. Source: yfinance prices, {args.source} earnings.")
-    md = results_markdown(ev, tab1, tab0, seas, robust, reg, audit, len(UNIVERSE), label,
+             else f"Generated {today}. Data: {src}; window ends {as_of}.")
+    md = results_markdown(ev, tab1, tab0, seas, robust, reg, audit, n_universe, label,
                           {"beat": beat_th})
+    md = md + "\n" + extra_markdown(extra, mt)
     (out_dir / "results_summary.md").write_text(md, encoding="utf-8")
+    wm = "SYNTHETIC SELF-TEST\nNOT REAL DATA" if args.selftest else None
     make_chart(paths[PRIMARY][(ev.label.isin(["beat", "miss"])).to_numpy()],
-               ev[ev.label.isin(["beat", "miss"])], out_dir / "car_beats_vs_misses.png",
-               "SYNTHETIC SELF-TEST\nNOT REAL DATA" if args.selftest else None)
+               ev[ev.label.isin(["beat", "miss"])], out_dir / "car_beats_vs_misses.png", wm)
+    if extra["portfolio_series"]:
+        make_portfolio_chart(extra["portfolio_series"], extra["portfolio"], out_dir / "long_short_portfolio.png", wm)
     print("\n" + md)
     if not args.selftest and args.update_readme:
         if inject_into_readme(ROOT / "README.md", md):
