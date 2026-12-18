@@ -48,11 +48,15 @@ CAR[1,k] regressed on the surprise itself, clipped to +/-50% so a few near-zero-
 | abnormal-return definition | market-adjusted (stock minus S&P 500) | car1_20 | 546 | 68 | -0.51% | -0.48 | 0.631 |
 | abnormal-return definition | sector-adjusted (stock minus sector ETF) | car1_5 | 546 | 68 | +0.03% | 0.07 | 0.944 |
 | abnormal-return definition | sector-adjusted (stock minus sector ETF) | car1_20 | 546 | 68 | -0.90% | -1.12 | 0.266 |
+| abnormal-return definition | market model with alpha set to zero (stock minus beta x S&P 500) | car1_5 | 546 | 68 | +0.17% | 0.29 | 0.775 |
+| abnormal-return definition | market model with alpha set to zero (stock minus beta x S&P 500) | car1_20 | 546 | 68 | +0.17% | 0.18 | 0.859 |
 | beat/miss threshold | +/-2% | car1_20 | 546 | 68 | -0.48% | -0.49 | 0.626 |
 | beat/miss threshold | +/-5% | car1_20 | 363 | 36 | -0.79% | -0.53 | 0.601 |
 | beat/miss threshold | +/-10% | car1_20 | 196 | 26 | -1.02% | -0.76 | 0.455 |
 | sub-period | first half (to/from 2024-04-16) | car1_20 | 272 | 44 | -1.09% | -1.02 | 0.313 |
 | sub-period | second half (to/from 2024-04-16) | car1_20 | 274 | 24 | +0.56% | 0.28 | 0.782 |
+| outliers | CARs winsorized at the 1st/99th percentile | car1_20 | 546 | 68 | -0.70% | -0.77 | 0.444 |
+| outliers | alpha set to zero, winsorized at 1st/99th percentile | car1_20 | 546 | 68 | +0.00% | 0.00 | 0.997 |
 | timing | only events with a known announcement time | car1_20 | 546 | 68 | -0.48% | -0.49 | 0.626 |
 
 **Data audit** (how many events were removed, and why)
@@ -90,25 +94,44 @@ Day-0 reaction effect on CAR[1,20] (per +5pp) by year, and leaving out one compa
 | 2026 | 112 | +0.77% | 0.187 |
 
 **Table 5 - Calendar-time long-short portfolio (could you trade it?)**  
-Buy good-news stocks and short bad-news stocks at the close of day 0, hold to day +20, each position hedged with beta x SPY. One return per trading day, so overlapping events and shared market shocks are handled properly; t-stat uses Newey-West standard errors. Costs are per side on the stock trades.
+Buy good-news stocks and short bad-news stocks at the close of day 0, hold to day +20, each position hedged with beta x SPY. One return per trading day, so overlapping events and shared market shocks are handled properly; t-stat uses Newey-West standard errors. Costs are per side on the stock trades. On days with fewer than 5 open positions the portfolio holds cash.
 
 | Signal | Positions | Days invested | Ann. return (gross) | Sharpe (gross) | t-stat | Breakeven cost | Sharpe at 5bp | Sharpe at 10bp |
 |---|---|---|---|---|---|---|---|---|
-| EPS beat / miss | 614 | 100% | -2.47% | -0.20 | -0.44 | n/a (loses before costs) | -0.41 | -0.61 |
-| Day-0 reaction (+/-2%) | 536 | 100% | +8.53% | 0.77 | 1.78 | 17.2bp | 0.55 | 0.32 |
-| Seasonal SUE (+/-1) | 428 | 99% | -2.71% | -0.20 | -0.44 | n/a (loses before costs) | -0.39 | -0.58 |
+| EPS beat / miss | 614 | 63% | +6.79% | 1.00 | 2.32 | 16.9bp | 0.70 | 0.41 |
+| Day-0 reaction (+/-2%) | 536 | 66% | +6.76% | 0.91 | 2.11 | 16.6bp | 0.64 | 0.36 |
+| Seasonal SUE (+/-1) | 428 | 57% | -2.99% | -0.43 | -1.03 | n/a (loses before costs) | -0.67 | -0.91 |
+
+How much do the portfolio results depend on the cash rule? Sharpe (t-stat) for different minimum numbers of open positions, with the share of days invested. If these swing around, the portfolio is too thin to draw conclusions from.
+
+| Minimum positions | EPS beat / miss | Day-0 reaction (+/-2%) | Seasonal SUE (+/-1) |
+|---|---|---|---|
+| 1 | -0.20 (-0.44), 100% invested | 0.77 (1.78), 100% invested | -0.20 (-0.44), 99% invested |
+| 3 | 0.21 (0.45), 89% invested | 1.02 (2.30), 93% invested | -0.22 (-0.51), 82% invested |
+| 5 | 1.00 (2.32), 63% invested | 0.91 (2.11), 66% invested | -0.43 (-1.03), 57% invested |
+| 10 | 0.40 (0.98), 39% invested | 1.05 (2.20), 35% invested | 0.32 (0.72), 29% invested |
+| 20 | 0.42 (1.14), 20% invested | -0.14 (-0.41), 6% invested | -0.61 (-0.43), 29% invested |
 
 **Statistical power.** With these sample sizes, the smallest 20-day beat-minus-miss gap the test would detect 80% of the time (at the 5% level) is 2.77%. Smaller effects could exist and go unnoticed.
 
-**Table 6 - Multiple-testing check.** 36 tests in total; 4 have p < 0.05 before correction (about 1.8 would be expected by chance alone). After Holm correction 0 remain; after Benjamini-Hochberg 0 remain. Smallest five p-values:
+**Table 6 - Multiple-testing check.** 40 tests in total; 6 have p < 0.05 before correction (about 2.0 would be expected by chance alone). After Holm correction 0 remain; after Benjamini-Hochberg 0 remain. Smallest five p-values:
 
 | Test | p | Holm-adjusted p | BH q-value |
 |---|---|---|---|
-| Seasonal SUE regression CAR[1,20] (clustered) | 0.011 | 0.389 | 0.174 |
-| Day-0 reaction buckets CAR[1,20] | 0.011 | 0.392 | 0.174 |
-| Day-0 reaction regression CAR[1,5] (clustered) | 0.016 | 0.532 | 0.174 |
-| Seasonal SUE buckets CAR[1,20] | 0.019 | 0.639 | 0.174 |
-| Calendar-time portfolio: Day-0 reaction (+/-2%) | 0.076 | 1.000 | 0.544 |
+| Seasonal SUE regression CAR[1,20] (clustered) | 0.011 | 0.432 | 0.163 |
+| Day-0 reaction buckets CAR[1,20] | 0.011 | 0.437 | 0.163 |
+| Day-0 reaction regression CAR[1,5] (clustered) | 0.016 | 0.595 | 0.163 |
+| Seasonal SUE buckets CAR[1,20] | 0.019 | 0.717 | 0.163 |
+| Calendar-time portfolio: EPS beat / miss | 0.020 | 0.732 | 0.163 |
+
+**Table 6b - Does the market model's alpha term change the answer?** The market model subtracts each stock's average extra return over the year before the event (alpha). Over a 20-day window that adds up, and good-news stocks have usually been doing well already, so it can manufacture a negative drift. Each row is a different definition of abnormal return; 20-day drift throughout.
+
+| Abnormal return | Uses alpha | Beat minus miss | p | p (by quarter) | SUE > +1 minus SUE < -1 | p | Day-0 reaction effect (per +5pp) | p (clustered) |
+|---|---|---|---|---|---|---|---|---|
+| market model (beta-adjusted S&P 500) | yes | -0.48% | 0.626 | 0.881 | -2.27% | 0.019** | +0.73% | 0.106 |
+| market-adjusted (stock minus S&P 500) | no | -0.51% | 0.631 | 0.812 | -0.72% | 0.488 | +0.76% | 0.107 |
+| sector-adjusted (stock minus sector ETF) | no | -0.90% | 0.266 | 0.547 | -0.76% | 0.351 | +0.67% | 0.099* |
+| market model with alpha set to zero (stock minus beta x S&P 500) | no | +0.17% | 0.859 | 0.400 | -0.61% | 0.525 | +0.79% | 0.081* |
 
 **Table 7 - Is day 0 in the right place?** Average size of the abnormal return (ignoring sign) on each day. If the timing rule works, day 0 should stand out.
 

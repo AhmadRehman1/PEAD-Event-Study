@@ -36,6 +36,7 @@ PRE_DAYS = 5
 POST_DAYS = max(HORIZONS)
 EST_WINDOW = (-250, -31)
 MIN_EST_OBS = 120
+MAX_DAILY_UP, MAX_DAILY_DOWN, MIN_PRICE = 1.00, -0.90, 1.0
 AFTER_CLOSE_HOUR = 16.0
 OPEN_HOUR = 9.5
 
@@ -43,7 +44,9 @@ METHODS = {
     "mm": "market model (beta-adjusted S&P 500)  [PRIMARY]",
     "ma": "market-adjusted (stock minus S&P 500)",
     "sa": "sector-adjusted (stock minus sector ETF)",
+    "bo": "market model with alpha set to zero (stock minus beta x S&P 500)",
     "ff4": "Fama-French 3 factors + momentum",
+    "ff4z": "Fama-French 4 factors with alpha set to zero",
 }
 PRIMARY = "mm"
 
@@ -233,11 +236,14 @@ def assign_day0(e: pd.DataFrame, cal: pd.DatetimeIndex) -> pd.DataFrame:
 
 
 def compute_abnormal_returns(events: pd.DataFrame, rets: pd.DataFrame, cal: pd.DatetimeIndex, audit: Counter,
-                             sector_map: dict, factors: pd.DataFrame | None = None):
+                             sector_map: dict, factors: pd.DataFrame | None = None, prices: pd.DataFrame | None = None):
     """For each event build the abnormal-return path from day -PRE_DAYS to day +POST_DAYS.
 
     abnormal return (AR) on a day = actual stock return - "normal" return
     cumulative abnormal return (CAR) = AR added up over the days of the window.
+    Events are dropped if the price data around them looks broken: a daily move above +100% or
+    below -90%, or a price under $1 (free data has glitches around bankruptcies, relistings
+    and IPOs that would otherwise swamp the averages).
     The sector and Fama-French versions are left blank for an event when their data doesn't
     cover it (e.g. the XLC sector ETF only starts in 2018), rather than dropping the event.
     """
@@ -247,7 +253,7 @@ def compute_abnormal_returns(events: pd.DataFrame, rets: pd.DataFrame, cal: pd.D
         f = factors.reindex(cal)
         fx = f[["Mkt-RF", "SMB", "HML", "Mom"]].to_numpy(float)
         rf = f["RF"].to_numpy(float)
-    methods = [m for m in METHODS if m != "ff4" or factors is not None]
+    methods = [m for m in METHODS if not m.startswith("ff4") or factors is not None]
     nan_path = np.full(PRE_DAYS + POST_DAYS + 1, np.nan)
     keep, out_rows, paths = [], [], {m: [] for m in methods}
     for i, ev in events.iterrows():
@@ -265,6 +271,12 @@ def compute_abnormal_returns(events: pd.DataFrame, rets: pd.DataFrame, cal: pd.D
             continue
         assert hi_est < lo_ev, "LOOKAHEAD GUARD: estimation window must end before the event window starts"
         s = rets[ev["ticker"]].to_numpy()
+        w = s[lo_est:hi_ev + 1]
+        lvl = prices[ev["ticker"]].to_numpy()[lo_est:hi_ev + 1] if prices is not None else np.array([np.inf])
+        if (np.nanmax(w, initial=0) > MAX_DAILY_UP or np.nanmin(w, initial=0) < MAX_DAILY_DOWN
+                or np.nanmin(lvl, initial=np.inf) < MIN_PRICE):
+            audit["dropped: suspect price data (daily move above +100% or below -90%, or price under $1)"] += 1
+            continue
         sec_name = sector_map.get(ev["ticker"], BENCH)
         sec = rets[sec_name].to_numpy() if sec_name in rets.columns else bench
 
@@ -281,7 +293,7 @@ def compute_abnormal_returns(events: pd.DataFrame, rets: pd.DataFrame, cal: pd.D
         if np.isnan(ys).any() or np.isnan(xs).any():
             audit["dropped: missing prices inside the event window"] += 1
             continue
-        ar = {"mm": ys - (alpha + beta * xs), "ma": ys - xs, "sa": ys - ss}
+        ar = {"mm": ys - (alpha + beta * xs), "ma": ys - xs, "sa": ys - ss, "bo": ys - beta * xs}
 
         if factors is not None:
             fe, re_ = fx[lo_est:hi_est + 1], rf[lo_est:hi_est + 1]
@@ -291,8 +303,9 @@ def compute_abnormal_returns(events: pd.DataFrame, rets: pd.DataFrame, cal: pd.D
                 X = np.column_stack([np.ones(okf.sum()), fe[okf]])
                 coef = np.linalg.lstsq(X, y[okf] - re_[okf], rcond=None)[0]
                 ar["ff4"] = (ys - rw) - (coef[0] + fw @ coef[1:])
+                ar["ff4z"] = (ys - rw) - fw @ coef[1:]
             else:
-                ar["ff4"] = nan_path
+                ar["ff4"] = ar["ff4z"] = nan_path
 
         row = {"beta": beta}
         for m, a in ar.items():
@@ -411,6 +424,17 @@ def robustness_checks(ev: pd.DataFrame) -> pd.DataFrame:
     for name, sub in (("first half", ev[ev.day0_date < cut]), ("second half", ev[ev.day0_date >= cut])):
         add("sub-period", f"{name} (to/from {cut.date()})", col,
             sub.loc[sub.label == "beat", col].to_numpy(), sub.loc[sub.label == "miss", col].to_numpy())
+
+    lo, hi = ev[col].quantile([0.01, 0.99])
+    wz = ev[col].clip(lo, hi)
+    add("outliers", "CARs winsorized at the 1st/99th percentile", col,
+        wz[ev.label == "beat"].to_numpy(float), wz[ev.label == "miss"].to_numpy(float))
+    bo = "bo_car1_20"
+    if bo in ev.columns:
+        lo, hi = ev[bo].quantile([0.01, 0.99])
+        wz = ev[bo].clip(lo, hi)
+        add("outliers", "alpha set to zero, winsorized at 1st/99th percentile", bo,
+            wz[ev.label == "beat"].to_numpy(float), wz[ev.label == "miss"].to_numpy(float))
 
     known = ev[~ev.timing.str.startswith("unknown")]
     add("timing", "only events with a known announcement time", col,
@@ -536,8 +560,14 @@ def results_markdown(ev, tab1, tab0, seas, robust, reg, audit, universe_n, run_l
              f"{'statistically distinguishable from zero' if r.p_beat < 0.05 else 'NOT statistically distinguishable from zero'} at the 5% level.")
     v.append(f"Misses moved {pct(r.mean_miss)} (t = {r.t_miss:.2f}, {peq(r.p_miss)}) - "
              f"{'statistically distinguishable from zero' if r.p_miss < 0.05 else 'NOT statistically distinguishable from zero'} at the 5% level.")
-    v.append(f"The beat-minus-miss gap was {pct(r.spread)} (t = {r.t_spread:.2f}, {peq(r.p_spread)}), i.e. "
-             f"{'the two groups do drift differently' if r.p_spread < 0.05 and r.spread > 0 else 'we cannot conclude the two groups drift differently'} at the 5% level.")
+    if r.p_spread >= 0.05:
+        gap_verdict = "we cannot conclude the two groups drift differently at the 5% level"
+    elif r.spread > 0:
+        gap_verdict = "the two groups do drift differently at the 5% level, in the direction PEAD predicts"
+    else:
+        gap_verdict = ("the gap is significant at the 5% level but in the opposite direction to PEAD "
+                       "(see Table 6b before reading anything into this)")
+    v.append(f"The beat-minus-miss gap was {pct(r.spread)} (t = {r.t_spread:.2f}, {peq(r.p_spread)}), i.e. {gap_verdict}.")
     sp = seas
     if not pd.isna(sp.get("p_spread", np.nan)):
         v.append(f"Robustness - clustering by earnings season ({sp['n_seasons']} quarters): the 20-day gap is "
@@ -587,9 +617,8 @@ def run_extra_analyses(ev: pd.DataFrame, paths: dict, rets: pd.DataFrame) -> dic
     ear = f"{PRIMARY}_ear"
     x["ear_by_year"] = pd.concat([xa.regress(g, ear, [col20], clip=0.20, scale=0.05).assign(year=y)
                                   for y, g in ev.groupby(ev["day0_date"].dt.year)], ignore_index=True)
-    loo = [xa.regress(ev[ev.ticker != t], ear, [col20], clip=0.20, scale=0.05).effect.iloc[0]
-           for t in ev.ticker.unique()]
-    x["ear_leave_one_out"] = (min(loo), max(loo))
+    loo = xa.leave_one_out_slopes(ev, ear, col20, "ticker", clip=0.20, scale=0.05)
+    x["ear_leave_one_out"] = (loo.min(), loo.max())
     x["bucket_ear"] = xa.bucket_test(ev, f"{PRIMARY}_ear", col20, 0.02, -0.02)
     x["bucket_sue"] = xa.bucket_test(ev, "sue", col20, 1.0, -1.0)
 
@@ -607,17 +636,56 @@ def run_extra_analyses(ev: pd.DataFrame, paths: dict, rets: pd.DataFrame) -> dic
         port_series[name] = ser
     x["portfolio"] = pd.DataFrame(port_rows)
     x["portfolio_series"] = port_series
+    sens = []
+    for k in (1, 3, 5, 10, 20):
+        row = {"min_positions": k}
+        for name, side in signals.items():
+            summ, _ = xa.calendar_time_portfolio(ev, pd.Series(side), rets, BENCH, POST_DAYS, min_positions=k)
+            if summ is not None:
+                row[f"{name}|sharpe"], row[f"{name}|t"] = summ["sharpe"], summ["t_nw"]
+                row[f"{name}|invested"] = summ["pct_days_invested"]
+        sens.append(row)
+    x["portfolio_sensitivity"] = pd.DataFrame(sens)
 
     b = ev.loc[ev.label == "beat", col20].to_numpy(float)
     m = ev.loc[ev.label == "miss", col20].to_numpy(float)
     se = np.sqrt(b.var(ddof=1) / len(b) + m.var(ddof=1) / len(m))
     x["mde_spread20"] = xa.Z_POWER * se
 
+    x["alpha_check"] = alpha_check(ev)
     x["timing"] = xa.timing_diagnostic(ev, paths[PRIMARY], PRE_DAYS)
     x["by_year"] = xa.by_period(ev, col20, ev["day0_date"].dt.year, "year")
     if ev["group"].nunique() > 1:
         x["by_group"] = xa.by_period(ev, col20, ev["group"], "group")
+        x["by_group_bo"] = xa.by_period(ev, "bo_car1_20", ev["group"], "group")
     return x
+
+
+def alpha_check(ev: pd.DataFrame) -> pd.DataFrame:
+    """The market model subtracts each stock's average extra return from the year before the
+    event (alpha). Over 20 days that adds up, and it differs between groups: stocks with good
+    news have usually been doing well already. This compares every definition of abnormal
+    return, with and without that alpha term, on the main tests."""
+    q = ev["day0_date"].dt.to_period("Q").astype(str)
+    rows = []
+    for m, desc in METHODS.items():
+        col = f"{m}_car1_20"
+        if col not in ev.columns:
+            continue
+        d = ev.dropna(subset=[col])
+        b = d.loc[d.label == "beat", col].to_numpy(float)
+        mi = d.loc[d.label == "miss", col].to_numpy(float)
+        t, p = t_diff(b, mi)
+        per_q = d[d.label.isin(["beat", "miss"])].groupby([q, "label"])[col].mean().unstack().dropna()
+        tq, pq = t_one((per_q["beat"] - per_q["miss"]).to_numpy())
+        sue = xa.bucket_test(d, "sue", col, 1.0, -1.0)
+        ear = xa.regress(d.assign(quarter=q), f"{m}_ear", [col], clip=0.20, scale=0.05, cluster="quarter")
+        rows.append({"method": desc.split("  ")[0], "uses_alpha": m in ("mm", "ff4"), "gap": b.mean() - mi.mean(),
+                     "t_gap": t, "p_gap": p, "p_gap_quarters": pq,
+                     "sue_gap": sue.get("spread", np.nan), "p_sue": sue.get("p", np.nan),
+                     "ear_effect": ear.effect.iloc[0] if len(ear) else np.nan,
+                     "p_ear_cluster": ear.p_cluster.iloc[0] if len(ear) else np.nan})
+    return pd.DataFrame(rows)
 
 
 def multiple_testing(tab1, reg, robust, seas, extra) -> pd.DataFrame:
@@ -685,7 +753,7 @@ def extra_markdown(x: dict, mt: pd.DataFrame) -> str:
              "Buy good-news stocks and short bad-news stocks at the close of day 0, hold to day +20, each "
              "position hedged with beta x SPY. One return per trading day, so overlapping events and shared "
              "market shocks are handled properly; t-stat uses Newey-West standard errors. Costs are per side "
-             "on the stock trades.\n")
+             "on the stock trades. On days with fewer than 5 open positions the portfolio holds cash.\n")
     L.append("| Signal | Positions | Days invested | Ann. return (gross) | Sharpe (gross) | t-stat | "
              "Breakeven cost | Sharpe at 5bp | Sharpe at 10bp |")
     L.append("|---|---|---|---|---|---|---|---|---|")
@@ -693,6 +761,18 @@ def extra_markdown(x: dict, mt: pd.DataFrame) -> str:
         be = "n/a (loses before costs)" if r.breakeven_bps <= 0 else f"{r.breakeven_bps:.1f}bp"
         L.append(f"| {r.signal} | {r.positions} | {r.pct_days_invested:.0%} | {pct(r.ann_return)} | "
                  f"{r.sharpe:.2f} | {r.t_nw:.2f} | {be} | {r.sharpe_net_5bp:.2f} | {r.sharpe_net_10bp:.2f} |")
+    L.append("")
+
+    sens = x["portfolio_sensitivity"]
+    names = [c.split("|")[0] for c in sens.columns if c.endswith("|sharpe")]
+    L.append("How much do the portfolio results depend on the cash rule? Sharpe (t-stat) for different minimum "
+             "numbers of open positions, with the share of days invested. If these swing around, the portfolio "
+             "is too thin to draw conclusions from.\n")
+    L.append("| Minimum positions | " + " | ".join(names) + " |")
+    L.append("|---|" + "---|" * len(names))
+    for _, r in sens.iterrows():
+        cells = [f"{r[f'{n}|sharpe']:.2f} ({r[f'{n}|t']:.2f}), {r[f'{n}|invested']:.0%} invested" for n in names]
+        L.append(f"| {int(r.min_positions)} | " + " | ".join(cells) + " |")
     L.append("")
 
     L.append(f"**Statistical power.** With these sample sizes, the smallest 20-day beat-minus-miss gap the test "
@@ -708,6 +788,19 @@ def extra_markdown(x: dict, mt: pd.DataFrame) -> str:
     L.append("|---|---|---|---|")
     for _, r in mt.head(5).iterrows():
         L.append(f"| {r.test} | {pv(r.p)} | {pv(r.p_holm)} | {pv(r.q_bh)} |")
+    L.append("")
+
+    L.append("**Table 6b - Does the market model's alpha term change the answer?** The market model subtracts "
+             "each stock's average extra return over the year before the event (alpha). Over a 20-day window that "
+             "adds up, and good-news stocks have usually been doing well already, so it can manufacture a negative "
+             "drift. Each row is a different definition of abnormal return; 20-day drift throughout.\n")
+    L.append("| Abnormal return | Uses alpha | Beat minus miss | p | p (by quarter) | SUE > +1 minus SUE < -1 | p | "
+             "Day-0 reaction effect (per +5pp) | p (clustered) |")
+    L.append("|---|---|---|---|---|---|---|---|---|")
+    for _, r in x["alpha_check"].iterrows():
+        L.append(f"| {r.method} | {'yes' if r.uses_alpha else 'no'} | {pct(r.gap)} | {pv(r.p_gap)}{stars(r.p_gap)} | "
+                 f"{pv(r.p_gap_quarters)} | {pct(r.sue_gap)} | {pv(r.p_sue)}{stars(r.p_sue)} | {pct(r.ear_effect)} | "
+                 f"{pv(r.p_ear_cluster)}{stars(r.p_ear_cluster)} |")
     L.append("")
 
     L.append("**Table 7 - Is day 0 in the right place?** Average size of the abnormal return (ignoring sign) on "
@@ -737,14 +830,16 @@ def extra_markdown(x: dict, mt: pd.DataFrame) -> str:
     period_table(x["by_year"], "year", "**Table 8 - Year by year** (20-day drift, beat minus miss)\n")
     if "by_group" in x:
         period_table(x["by_group"], "group", "**Table 9 - By company size** (index membership at the time; "
-                                             "20-day drift, beat minus miss)\n")
+                                             "20-day drift, beat minus miss, market model)\n")
+        period_table(x["by_group_bo"], "group", "**Table 9b - By company size, alpha set to zero** "
+                                                "(see Table 6b for why this matters)\n")
     return "\n".join(L)
 
 
 def make_portfolio_chart(series: dict, summary: pd.DataFrame, out_png: Path, watermark: str | None):
     """Cumulative return before costs for each signal's long-short portfolio."""
     colors = [BLUE, ORANGE, "#1baf7a"]
-    fig, ax = plt.subplots(figsize=(10, 5.8), dpi=160)
+    fig, ax = plt.subplots(figsize=(10, 6.4), dpi=160)
     fig.patch.set_facecolor(SURFACE)
     ax.set_facecolor(SURFACE)
     ends = []
@@ -760,7 +855,8 @@ def make_portfolio_chart(series: dict, summary: pd.DataFrame, out_png: Path, wat
     for i in range(1, len(ends)):
         ends[i][1] = max(ends[i][1], ends[i - 1][1] + gap)
     for value, y, x_end in ends:
-        ax.text(x_end + pd.Timedelta(days=20), y, f"{value:+.0f}%", va="center", ha="left", fontsize=10, color=INK)
+        ax.annotate(f"{value:+.0f}%", xy=(x_end, y), xytext=(9, 0), textcoords="offset points",
+                    va="center", ha="left", fontsize=10, color=INK)
     ax.axhline(0, color=AXIS, lw=1)
     ax.grid(axis="y", color=GRID, lw=1)
     for sp in ("top", "right", "left", "bottom"):
@@ -768,17 +864,61 @@ def make_portfolio_chart(series: dict, summary: pd.DataFrame, out_png: Path, wat
     ax.tick_params(colors=MUTED, length=0, labelsize=10)
     ax.set_ylabel("Cumulative return before costs", color=INK2, fontsize=10.5)
     ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:+.0f}%" if v else "0%"))
-    ax.legend(loc="upper left", frameon=False, fontsize=9.5, labelcolor=INK2)
+    ax.legend(loc="lower left", bbox_to_anchor=(0.0, 1.01), frameon=False, fontsize=9.5, labelcolor=INK2)
     fig.text(0.075, 0.95, "Which definition of 'surprise' can you trade?", fontsize=15,
              fontweight="semibold", color=INK, ha="left")
     fig.text(0.075, 0.905, "Long good news, short bad news, from the close of day 0 to day +20, hedged with beta x SPY",
              fontsize=10.5, color=INK2, ha="left")
-    fig.text(0.075, 0.015, "Equal weight across open positions; one return per trading day. Before transaction costs "
-                           "(see Table 5 for breakeven costs). t-stats use Newey-West standard errors.",
+    fig.text(0.075, 0.015, "Equal weight across open positions (cash on days with fewer than 5); one return per trading day.\n"
+                           "Before transaction costs - see Table 5 for breakeven costs. t-stats use Newey-West standard errors.",
              fontsize=8.5, color=MUTED, ha="left", va="bottom")
     if watermark:
         fig.text(0.5, 0.5, watermark, fontsize=30, color="#b0aea5", alpha=0.35, ha="center", va="center", rotation=25)
-    fig.subplots_adjust(left=0.09, right=0.91, top=0.84, bottom=0.12)
+    fig.subplots_adjust(left=0.09, right=0.91, top=0.74, bottom=0.13)
+    fig.savefig(out_png, facecolor=SURFACE)
+    plt.close(fig)
+
+
+def make_alpha_chart(check: pd.DataFrame, out_png: Path, watermark: str | None):
+    """20-day beat-minus-miss gap with a 95% interval for each definition of abnormal return."""
+    d = check.dropna(subset=["gap", "t_gap"]).iloc[::-1].reset_index(drop=True)
+    se = (d.gap / d.t_gap).abs()
+    short = {"market model (beta-adjusted S&P 500)": "Market model",
+             "market-adjusted (stock minus S&P 500)": "Stock minus S&P 500",
+             "sector-adjusted (stock minus sector ETF)": "Stock minus sector ETF",
+             "market model with alpha set to zero (stock minus beta x S&P 500)": "Market model, alpha set to zero",
+             "Fama-French 3 factors + momentum": "Fama-French 4-factor",
+             "Fama-French 4 factors with alpha set to zero": "Fama-French 4-factor, alpha set to zero"}
+    fig, ax = plt.subplots(figsize=(10, 1.6 + 0.62 * len(d)), dpi=160)
+    fig.patch.set_facecolor(SURFACE)
+    ax.set_facecolor(SURFACE)
+    for i, r in d.iterrows():
+        color = ORANGE if r.uses_alpha else BLUE
+        lo, hi = (r.gap - 1.96 * se[i]) * 100, (r.gap + 1.96 * se[i]) * 100
+        ax.plot([lo, hi], [i, i], color=color, lw=2, solid_capstyle="round")
+        ax.plot([r.gap * 100], [i], "o", ms=9, color=color, mec=SURFACE, mew=2, zorder=5)
+        ax.annotate(f"{r.gap * 100:+.2f}%", xy=(hi, i), xytext=(8, 0), textcoords="offset points",
+                    va="center", fontsize=9.5, color=INK)
+    ax.set_yticks(range(len(d)))
+    ax.set_yticklabels([short.get(m, m) for m in d.method], color=INK2, fontsize=10)
+    ax.axvline(0, color=AXIS, lw=1)
+    ax.grid(axis="x", color=GRID, lw=1)
+    for sp in ("top", "right", "left", "bottom"):
+        ax.spines[sp].set_visible(False)
+    ax.tick_params(colors=MUTED, length=0, labelsize=10)
+    ax.xaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:+.1f}%" if v else "0%"))
+    ax.set_xlabel("20-day drift, beats minus misses (dot = estimate, line = 95% interval)", color=INK2, fontsize=10)
+    lo_x, hi_x = ax.get_xlim()
+    ax.set_xlim(lo_x, hi_x + (hi_x - lo_x) * 0.12)
+    ax.plot([], [], "o", color=ORANGE, label="Subtracts the stock's pre-event alpha")
+    ax.plot([], [], "o", color=BLUE, label="Alpha set to zero")
+    ax.legend(loc="lower left", bbox_to_anchor=(0.0, 1.0), ncol=2, frameon=False, fontsize=9.5, labelcolor=INK2)
+    h = 1.6 + 0.62 * len(d)
+    fig.text(0.03, 1 - 0.18 / h, "Does subtracting each stock's pre-event alpha change the answer?", fontsize=14,
+             fontweight="semibold", color=INK, ha="left", va="top")
+    if watermark:
+        fig.text(0.5, 0.5, watermark, fontsize=26, color="#b0aea5", alpha=0.35, ha="center", va="center", rotation=15)
+    fig.subplots_adjust(left=0.3, right=0.96, top=1 - 0.95 / h, bottom=0.6 / h)
     fig.savefig(out_png, facecolor=SURFACE)
     plt.close(fig)
 
@@ -866,7 +1006,7 @@ def main():
     events = classify_events(earn, beat_th, miss_th, audit)
     events = assign_day0(events, cal)
     events = events.merge(sue, on=["ticker", "announce_date"], how="left")
-    ev, paths = compute_abnormal_returns(events, rets, cal, audit, uni.sector_map, factors)
+    ev, paths = compute_abnormal_returns(events, rets, cal, audit, uni.sector_map, factors, px.reindex(cal))
     if ev.empty:
         sys.exit("No usable events - check the data audit above.")
     audit["events kept for analysis (all labels)"] = len(ev)
@@ -893,9 +1033,12 @@ def main():
     extra["portfolio"].to_csv(out_dir / "calendar_time_portfolio.csv", index=False)
     mt.to_csv(out_dir / "multiple_testing.csv", index=False)
     extra["timing"].to_csv(out_dir / "timing_check.csv", index=False)
+    extra["alpha_check"].to_csv(out_dir / "alpha_check.csv", index=False)
+    extra["portfolio_sensitivity"].to_csv(out_dir / "portfolio_sensitivity.csv", index=False)
     extra["by_year"].to_csv(out_dir / "by_year.csv", index=False)
     if "by_group" in extra:
         extra["by_group"].to_csv(out_dir / "by_size_group.csv", index=False)
+        extra["by_group_bo"].to_csv(out_dir / "by_size_group_alpha_zero.csv", index=False)
 
     src = "synthetic" if args.selftest else f"{args.universe}, {args.years} years, yfinance"
     label = ("SYNTHETIC SELF-TEST - NOT REAL MARKET DATA" if args.selftest
@@ -907,6 +1050,7 @@ def main():
     wm = "SYNTHETIC SELF-TEST\nNOT REAL DATA" if args.selftest else None
     make_chart(paths[PRIMARY][(ev.label.isin(["beat", "miss"])).to_numpy()],
                ev[ev.label.isin(["beat", "miss"])], out_dir / "car_beats_vs_misses.png", wm)
+    make_alpha_chart(extra["alpha_check"], out_dir / "alpha_check.png", wm)
     if extra["portfolio_series"]:
         make_portfolio_chart(extra["portfolio_series"], extra["portfolio"], out_dir / "long_short_portfolio.png", wm)
     print("\n" + md)

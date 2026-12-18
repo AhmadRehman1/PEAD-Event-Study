@@ -1,5 +1,6 @@
 data/
 results_selftest/
+results_*/event_level_results.csv
 __pycache__/
 *.pyc
 .venv/

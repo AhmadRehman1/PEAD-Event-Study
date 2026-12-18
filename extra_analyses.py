@@ -107,38 +107,39 @@ def newey_west_t(x: np.ndarray, lags: int = 10) -> float:
 
 
 def calendar_time_portfolio(ev: pd.DataFrame, side: pd.Series, rets: pd.DataFrame, bench: str,
-                            horizon: int, costs_bps=(5, 10, 20)):
+                            horizon: int, costs_bps=(5, 10, 20), min_positions: int = 5):
     """Each event becomes a position held from the close of day 0 to day +horizon:
     long the stock (good news) or short it (bad news), hedged with beta x SPY using the beta
     estimated before the event. Every day the portfolio is equally weighted across open
-    positions. Returns summary stats and the daily return/turnover series."""
+    positions. On days with fewer than `min_positions` open it sits in cash, so a couple of
+    stocks can't drive the result (this mostly bites at the very start and end of the sample).
+    Returns summary stats and the daily return/turnover series."""
     T = len(rets)
-    rm = rets[bench].to_numpy(float)
-    pos = []
-    for (_, e), s in zip(ev.iterrows(), side):
-        if s == 0 or pd.isna(s):
-            continue
-        p0 = int(e["day0_pos"])
-        t = np.arange(p0 + 1, min(p0 + horizon, T - 1) + 1)
-        r = rets[e["ticker"]].to_numpy(float)[t] - e["beta"] * rm[t]
-        ok = ~np.isnan(r)
-        if ok.any():
-            pos.append((t[ok], s * r[ok], s))
-    if not pos:
+    side = np.asarray(side, float)
+    keep = (side != 0) & ~np.isnan(side)
+    if not keep.any():
         return None, None
+    e = ev.loc[keep]
+    s = side[keep]
+    R = rets.to_numpy(float)
+    rm = rets[bench].to_numpy(float)
+    col = rets.columns.get_indexer(e["ticker"])
+    days = e["day0_pos"].to_numpy(int)[:, None] + np.arange(1, horizon + 1)[None, :]
+    inside = days < T
+    days_c = np.minimum(days, T - 1)
+    r = R[days_c, col[:, None]] - e["beta"].to_numpy(float)[:, None] * rm[days_c]
+    valid = inside & ~np.isnan(r) & (col[:, None] >= 0)
     n = np.zeros(T)
     tot = np.zeros(T)
-    for t, r, _ in pos:
-        np.add.at(n, t, 1)
-        np.add.at(tot, t, r)
-    turn = np.zeros(T + 1)
-    for t, _, s in pos:
-        w = np.zeros(len(t) + 1)
-        w[:-1] = s / n[t]
-        days = np.append(t, t[-1] + 1)
-        prev = np.concatenate([[0.0], w[:-1]])
-        np.add.at(turn, days, np.abs(w - prev))
-    active = n > 0
+    np.add.at(n, days_c[valid], 1)
+    np.add.at(tot, days_c[valid], (s[:, None] * np.where(valid, r, 0.0))[valid])
+    active = n >= min_positions
+    w = np.where(valid & active[days_c], s[:, None] / np.maximum(n[days_c], 1), 0.0)
+    w_full = np.concatenate([w, np.zeros((len(w), 1))], axis=1)
+    prev = np.concatenate([np.zeros((len(w), 1)), w], axis=1)
+    when = np.concatenate([days, days[:, -1:] + 1], axis=1)
+    turn = np.zeros(T + horizon + 2)
+    np.add.at(turn, when.ravel(), np.abs(w_full - prev).ravel())
     first, last = np.argmax(active), T - 1 - np.argmax(active[::-1])
     span = slice(first, last + 1)
     daily = np.where(active, tot / np.where(active, n, 1), 0.0)[span]
@@ -214,3 +215,16 @@ def by_period(ev: pd.DataFrame, col: str, key: pd.Series, label: str) -> pd.Data
             row.update({"spread": b.mean() - m.mean(), "t": t, "p": p})
         rows.append(row)
     return pd.DataFrame(rows)
+
+
+def leave_one_out_slopes(ev: pd.DataFrame, xcol: str, ycol: str, group: str, clip: float, scale: float) -> pd.Series:
+    """OLS slope of y on clipped x, re-estimated leaving out each group (company) in turn.
+    Done from per-group sums, so it costs one pass instead of one regression per company."""
+    d = ev.dropna(subset=[xcol, ycol])
+    x = np.clip(d[xcol].to_numpy(float), -clip, clip)
+    y = d[ycol].to_numpy(float)
+    g = pd.DataFrame({"g": d[group].to_numpy(), "n": 1.0, "x": x, "y": y, "xx": x * x, "xy": x * y}).groupby("g").sum()
+    tot = g.sum()
+    rest = tot - g
+    slope = (rest.n * rest.xy - rest.x * rest.y) / (rest.n * rest.xx - rest.x ** 2)
+    return slope * scale
